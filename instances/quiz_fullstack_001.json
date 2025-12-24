@@ -1,0 +1,8 @@
+{
+  "instance_id": "quiz_fullstack_001",
+  "problem_statement": "Build a complete quiz platform web app from scratch using Flask and React.",
+  "base_commit": "repository_before",
+  "test_patch": "tests/",
+  "environment_setup": "Dockerfile"
+}
+

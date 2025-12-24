@@ -1,0 +1,959 @@
+diff --git a/repository_before/.gitkeep b/repository_after/README.md
+similarity index 100%
+rename from repository_before/.gitkeep
+rename to repository_after/README.md
+diff --git a/repository_after/backend/app.py b/repository_after/backend/app.py
+new file mode 100644
+index 0000000..5207727
+--- /dev/null
++++ b/repository_after/backend/app.py
+@@ -0,0 +1,338 @@
++import json
++import uuid
++import re
++from datetime import datetime, timedelta
++from flask import Flask, request, jsonify
++from flask_cors import CORS
++from sqlalchemy import text, func
++from models import db, Quiz, Question, QuizSession, QuizResult
++
++# Initialize Flask app
++app = Flask(__name__)
++CORS(app)
++
++# Configuration
++app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///quiz_platform.db'
++app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
++app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
++    'connect_args': {'check_same_thread': False}
++}
++
++# Initialize database
++db.init_app(app)
++
++# Helper functions
++def get_utc_now():
++    """Return current UTC time as ISO 8601 string"""
++    return datetime.utcnow().isoformat() + 'Z'
++
++def parse_utc_timestamp(timestamp_str):
++    """Parse ISO 8601 timestamp string to datetime object"""
++    if timestamp_str.endswith('Z'):
++        timestamp_str = timestamp_str[:-1]
++    return datetime.fromisoformat(timestamp_str)
++
++def calculate_time_remaining(expires_at_str):
++    """Calculate remaining time in seconds"""
++    expires_at = parse_utc_timestamp(expires_at_str)
++    now = datetime.utcnow()
++    if expires_at <= now:
++        return 0
++    return int((expires_at - now).total_seconds())
++
++def is_valid_email(email):
++    """Basic email validation"""
++    pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
++    return re.match(pattern, email) is not None
++
++# Routes
++@app.route('/api/quizzes', methods=['GET'])
++def get_quizzes():
++    """Get all available quizzes"""
++    try:
++        quizzes = Quiz.query.all()
++        return jsonify([{
++            'id': q.id,
++            'title': q.title,
++            'difficulty': q.difficulty,
++            'total_attempts': q.total_attempts,
++            'average_score': round(q.average_score, 1),
++            'pass_rate': round(q.pass_rate, 1)
++        } for q in quizzes]), 200
++    except Exception as e:
++        return jsonify({'error': 'Failed to fetch quizzes'}), 500
++
++@app.route('/api/quiz/start', methods=['POST'])
++def start_quiz():
++    """Start a new quiz session"""
++    try:
++        data = request.get_json()
++        
++        # Validate required fields
++        if not data or 'quiz_id' not in data or 'user_email' not in data:
++            return jsonify({'error': 'Missing required fields: quiz_id and user_email'}), 400
++        
++        quiz_id = data['quiz_id']
++        user_email = data['user_email'].strip().lower()
++        
++        # Validate email format
++        if not is_valid_email(user_email):
++            return jsonify({'error': 'Invalid email format'}), 400
++        
++        # Check if quiz exists
++        quiz = Quiz.query.get(quiz_id)
++        if not quiz:
++            return jsonify({'error': 'Quiz not found'}), 404
++        
++        # Check 1: User completed this quiz in last 24 hours
++        twenty_four_hours_ago = (datetime.utcnow() - timedelta(hours=24)).isoformat() + 'Z'
++        recent_completion = QuizResult.query.filter(
++            QuizResult.user_email == user_email,
++            QuizResult.quiz_id == quiz_id,
++            QuizResult.submitted_at >= twenty_four_hours_ago
++        ).first()
++        
++        if recent_completion:
++            return jsonify({'error': 'Cannot retake quiz within 24 hours'}), 429
++        
++        # Check 2: Active uncompleted session exists
++        active_session = QuizSession.query.filter(
++            QuizSession.user_email == user_email,
++            QuizSession.quiz_id == quiz_id,
++            QuizSession.completed == 0
++        ).first()
++        
++        if active_session:
++            # Check if the active session has expired
++            if calculate_time_remaining(active_session.expires_at) > 0:
++                return jsonify({'error': 'Active uncompleted session exists'}), 409
++        
++        # Get all questions for this quiz
++        all_questions = Question.query.filter_by(quiz_id=quiz_id).all()
++        if len(all_questions) < 10:
++            return jsonify({'error': 'Insufficient questions for quiz'}), 500
++        
++        # Randomly select 10 questions
++        import random
++        selected_questions = random.sample(all_questions, 10)
++        question_ids = [q.id for q in selected_questions]
++        
++        # Generate unique session ID
++        session_id = str(uuid.uuid4())
++        created_at = get_utc_now()
++        expires_at = (datetime.utcnow() + timedelta(minutes=30)).isoformat() + 'Z'
++        
++        # Create new session
++        new_session = QuizSession(
++            session_id=session_id,
++            quiz_id=quiz_id,
++            user_email=user_email,
++            question_ids=json.dumps(question_ids),  # Store as JSON string
++            created_at=created_at,
++            expires_at=expires_at,
++            completed=0
++        )
++        
++        db.session.add(new_session)
++        db.session.commit()
++        
++        # Prepare response (exclude correct answers)
++        response_questions = [{
++            'id': q.id,
++            'text': q.question_text,
++            'options': {
++                'A': q.option_a,
++                'B': q.option_b,
++                'C': q.option_c,
++                'D': q.option_d
++            }
++        } for q in selected_questions]
++        
++        return jsonify({
++            'session_id': session_id,
++            'questions': response_questions,
++            'expires_at': expires_at
++        }), 201
++        
++    except Exception as e:
++        db.session.rollback()
++        return jsonify({'error': f'Failed to start quiz: {str(e)}'}), 500
++
++@app.route('/api/quiz/session/<session_id>', methods=['GET'])
++def get_session(session_id):
++    """Get session details and questions"""
++    try:
++        session = QuizSession.query.get(session_id)
++        
++        if not session:
++            return jsonify({'error': 'Session not found'}), 404
++        
++        # Check if session has expired
++        time_remaining = calculate_time_remaining(session.expires_at)
++        if time_remaining <= 0:
++            return jsonify({'error': 'Session expired'}), 410
++        
++        # Parse question IDs from JSON string
++        question_ids = json.loads(session.question_ids)
++        
++        # Get questions in the same order as stored
++        questions = Question.query.filter(Question.id.in_(question_ids)).all()
++        question_map = {q.id: q for q in questions}
++        ordered_questions = [question_map[qid] for qid in question_ids if qid in question_map]
++        
++        # Prepare response (exclude correct answers)
++        response_questions = [{
++            'id': q.id,
++            'text': q.question_text,
++            'options': {
++                'A': q.option_a,
++                'B': q.option_b,
++                'C': q.option_c,
++                'D': q.option_d
++            }
++        } for q in ordered_questions]
++        
++        return jsonify({
++            'questions': response_questions,
++            'time_remaining': time_remaining
++        }), 200
++        
++    except Exception as e:
++        return jsonify({'error': f'Failed to get session: {str(e)}'}), 500
++
++@app.route('/api/quiz/submit', methods=['POST'])
++def submit_quiz():
++    """Submit quiz answers and calculate results"""
++    try:
++        data = request.get_json()
++        
++        # Validate required fields
++        if not data or 'session_id' not in data or 'answers' not in data:
++            return jsonify({'error': 'Missing required fields: session_id and answers'}), 400
++        
++        session_id = data['session_id']
++        answers = data['answers']
++        
++        # Start a transaction with row-level locking
++        session = db.session.query(QuizSession).with_for_update().filter_by(
++            session_id=session_id
++        ).first()
++        
++        if not session:
++            return jsonify({'error': 'Session not found'}), 404
++        
++        # Check if session has expired
++        if calculate_time_remaining(session.expires_at) <= 0:
++            return jsonify({'error': 'Session expired'}), 410
++        
++        # Check if session was already submitted
++        if session.completed == 1:
++            return jsonify({'error': 'Session already submitted'}), 409
++        
++        # Parse question IDs
++        question_ids = json.loads(session.question_ids)
++        
++        # Validate answer count
++        if len(answers) != 10:
++            return jsonify({'error': 'Must answer all 10 questions'}), 400
++        
++        # Validate all question IDs are present and no duplicates
++        answer_question_ids = [a['question_id'] for a in answers]
++        if len(set(answer_question_ids)) != 10 or sorted(answer_question_ids) != sorted(question_ids):
++            return jsonify({'error': 'Invalid question IDs in answers'}), 400
++        
++        # Validate answer format
++        for answer in answers:
++            if 'question_id' not in answer or 'selected' not in answer:
++                return jsonify({'error': 'Invalid answer format'}), 400
++            if answer['selected'] not in ['A', 'B', 'C', 'D']:
++                return jsonify({'error': 'Invalid answer option'}), 400
++        
++        # Get questions and calculate score
++        questions = Question.query.filter(Question.id.in_(question_ids)).all()
++        question_map = {q.id: q for q in questions}
++        answer_map = {a['question_id']: a['selected'] for a in answers}
++        
++        correct_count = 0
++        for q_id in question_ids:
++            if q_id in question_map and q_id in answer_map:
++                if answer_map[q_id] == question_map[q_id].correct_answer:
++                    correct_count += 1
++        
++        score = (correct_count / 10) * 100
++        passed = score >= 70
++        
++        # Lock the quiz row for statistics update
++        quiz = db.session.query(Quiz).with_for_update().filter_by(id=session.quiz_id).first()
++        
++        # Update quiz statistics
++        old_attempts = quiz.total_attempts or 0
++        new_attempts = old_attempts + 1
++        
++        # Update average score
++        if old_attempts == 0:
++            quiz.average_score = score
++        else:
++            quiz.average_score = ((quiz.average_score * old_attempts) + score) / new_attempts
++        
++        quiz.total_attempts = new_attempts
++        
++        # Track passes directly to avoid race on aggregate count
++        quiz.total_passes = (quiz.total_passes or 0) + (1 if passed else 0)
++        quiz.pass_rate = (quiz.total_passes / new_attempts) * 100
++        
++        # Calculate global rank (number of users with better score + 1)
++        better_scores = db.session.query(func.count(QuizResult.id)).filter(
++            QuizResult.quiz_id == session.quiz_id,
++            QuizResult.score > score
++        ).scalar() or 0
++        
++        global_rank = better_scores + 1
++        
++        # Save quiz result
++        new_result = QuizResult(
++            session_id=session_id,
++            quiz_id=session.quiz_id,
++            user_email=session.user_email,
++            score=score,
++            passed=1 if passed else 0,
++            submitted_at=get_utc_now()
++        )
++        
++        # Mark session as completed
++        session.completed = 1
++        
++        db.session.add(new_result)
++        db.session.commit()
++        
++        # Return response
++        return jsonify({
++            'score': round(score, 1),
++            'passed': passed,
++            'correct_count': correct_count,
++            'total_questions': 10,
++            'global_rank': global_rank,
++            'quiz_stats': {
++                'total_attempts': quiz.total_attempts,
++                'average_score': round(quiz.average_score, 1),
++                'pass_rate': round(quiz.pass_rate, 1)
++            }
++        }), 200
++        
++    except Exception as e:
++        db.session.rollback()
++        return jsonify({'error': f'Failed to submit quiz: {str(e)}'}), 500
++
++# Initialize database
++with app.app_context():
++    # Enable foreign keys in SQLite
++    with db.engine.connect() as conn:
++        conn.execute(text('PRAGMA foreign_keys = ON'))
++        conn.commit()
++    
++    # Create all tables (only if they don't exist)
++    db.create_all()
++    print("Database initialized successfully!")
++
++if __name__ == '__main__':
++    app.run(debug=True, host='127.0.0.1', port=5000)
+\ No newline at end of file
+diff --git a/repository_after/backend/models.py b/repository_after/backend/models.py
+new file mode 100644
+index 0000000..aaaaa15
+--- /dev/null
++++ b/repository_after/backend/models.py
+@@ -0,0 +1,60 @@
++from flask_sqlalchemy import SQLAlchemy
++
++db = SQLAlchemy()
++
++
++class Quiz(db.Model):
++    __tablename__ = 'quizzes'
++    id = db.Column(db.Integer, primary_key=True)
++    title = db.Column(db.Text, nullable=False)
++    difficulty = db.Column(db.Text)
++    total_attempts = db.Column(db.Integer, default=0)
++    total_passes = db.Column(db.Integer, default=0)
++    average_score = db.Column(db.Float, default=0.0)
++    pass_rate = db.Column(db.Float, default=0.0)
++
++
++class Question(db.Model):
++    __tablename__ = 'questions'
++    id = db.Column(db.Integer, primary_key=True)
++    quiz_id = db.Column(db.Integer, db.ForeignKey('quizzes.id', ondelete='CASCADE'), nullable=False)
++    question_text = db.Column(db.Text, nullable=False)
++    option_a = db.Column(db.Text, nullable=False)
++    option_b = db.Column(db.Text, nullable=False)
++    option_c = db.Column(db.Text, nullable=False)
++    option_d = db.Column(db.Text, nullable=False)
++    correct_answer = db.Column(db.Text, nullable=False)
++
++    __table_args__ = (
++        db.CheckConstraint("correct_answer IN ('A', 'B', 'C', 'D')", name='check_correct_answer'),
++    )
++
++
++class QuizSession(db.Model):
++    __tablename__ = 'quiz_sessions'
++    session_id = db.Column(db.Text, primary_key=True)
++    quiz_id = db.Column(db.Integer, db.ForeignKey('quizzes.id', ondelete='CASCADE'), nullable=False)
++    user_email = db.Column(db.Text, nullable=False)
++    question_ids = db.Column(db.Text, nullable=False)  # JSON string
++    created_at = db.Column(db.Text, nullable=False)
++    expires_at = db.Column(db.Text, nullable=False)
++    completed = db.Column(db.Integer, default=0)
++
++    __table_args__ = (
++        db.Index('idx_sessions_user_quiz', 'user_email', 'quiz_id', 'completed'),
++    )
++
++
++class QuizResult(db.Model):
++    __tablename__ = 'quiz_results'
++    id = db.Column(db.Integer, primary_key=True)
++    session_id = db.Column(db.Text, db.ForeignKey('quiz_sessions.session_id', ondelete='CASCADE'), unique=True, nullable=False)
++    quiz_id = db.Column(db.Integer, db.ForeignKey('quizzes.id', ondelete='CASCADE'), nullable=False)
++    user_email = db.Column(db.Text, nullable=False)
++    score = db.Column(db.Float, nullable=False)
++    passed = db.Column(db.Integer, nullable=False)
++    submitted_at = db.Column(db.Text, nullable=False)
++
++    __table_args__ = (
++        db.Index('idx_results_quiz_score', 'quiz_id', 'score'),
++    )
+\ No newline at end of file
+diff --git a/repository_after/backend/requirements.txt b/repository_after/backend/requirements.txt
+new file mode 100644
+index 0000000..a4b62f0
+--- /dev/null
++++ b/repository_after/backend/requirements.txt
+@@ -0,0 +1,5 @@
++Flask==3.0.0
++Flask-SQLAlchemy==3.1.1
++Flask-CORS==4.0.0
++python-dotenv==1.0.0
++
+diff --git a/repository_after/backend/seed.py b/repository_after/backend/seed.py
+new file mode 100644
+index 0000000..815529a
+--- /dev/null
++++ b/repository_after/backend/seed.py
+@@ -0,0 +1,143 @@
++from app import app
++from models import db, Quiz, Question
++
++def seed_database():
++    with app.app_context():
++        # Check if quiz already exists
++        existing_quiz = Quiz.query.filter_by(title='Python Fundamentals').first()
++        if existing_quiz:
++            print('Python Fundamentals quiz already exists. Skipping seed.')
++            return
++        
++        # Create Python quiz
++        python_quiz = Quiz(
++            title='Python Fundamentals',
++            difficulty='Medium',
++            total_attempts=0,
++            average_score=0.0,
++            pass_rate=0.0
++        )
++        db.session.add(python_quiz)
++        db.session.commit()
++        
++        # Python questions (20 total)
++        questions_data = [
++            {
++                'text': 'What is the output of print(2 + 3 * 2)?',
++                'a': '10', 'b': '8', 'c': '7', 'd': '5',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which keyword is used to define a function in Python?',
++                'a': 'func', 'b': 'define', 'c': 'def', 'd': 'function',
++                'correct': 'C'
++            },
++            {
++                'text': 'What is the output of print(len("Hello World"))?',
++                'a': '10', 'b': '11', 'c': '12', 'd': '9',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which data structure is mutable in Python?',
++                'a': 'Tuple', 'b': 'String', 'c': 'List', 'd': 'Integer',
++                'correct': 'C'
++            },
++            {
++                'text': 'What is the output of print(5 % 2)?',
++                'a': '2', 'b': '1', 'c': '0', 'd': '3',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which keyword is used to start exception handling in Python?',
++                'a': 'try', 'b': 'catch', 'c': 'except', 'd': 'handle',
++                'correct': 'A'
++            },
++            {
++                'text': 'What is the output of print("Hello" + "World")?',
++                'a': 'Hello World', 'b': 'HelloWorld', 'c': 'Hello+World', 'd': 'Error',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which function is used to read input from the user?',
++                'a': 'input()', 'b': 'read()', 'c': 'get()', 'd': 'scan()',
++                'correct': 'A'
++            },
++            {
++                'text': 'What is the output of print(2 ** 3)?',
++                'a': '6', 'b': '8', 'c': '9', 'd': '5',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which data structure is used to store key-value pairs?',
++                'a': 'List', 'b': 'Tuple', 'c': 'Dictionary', 'd': 'Set',
++                'correct': 'C'
++            },
++            {
++                'text': 'What is the output of print(bool(0))?',
++                'a': 'True', 'b': 'False', 'c': 'None', 'd': 'Error',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which keyword is used to create a class in Python?',
++                'a': 'class', 'b': 'object', 'c': 'instance', 'd': 'create',
++                'correct': 'A'
++            },
++            {
++                'text': 'What is the output of print(round(3.14159, 2))?',
++                'a': '3.14', 'b': '3.15', 'c': '3.1', 'd': '3.2',
++                'correct': 'A'
++            },
++            {
++                'text': 'Which function is used to convert a string to an integer?',
++                'a': 'str()', 'b': 'int()', 'c': 'float()', 'd': 'convert()',
++                'correct': 'B'
++            },
++            {
++                'text': 'What is the output of print("Hello".upper())?',
++                'a': 'hello', 'b': 'HELLO', 'c': 'Hello', 'd': 'HELLO WORLD',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which loop is used to iterate over a sequence?',
++                'a': 'for', 'b': 'while', 'c': 'do-while', 'd': 'repeat',
++                'correct': 'A'
++            },
++            {
++                'text': 'What is the output of print(None == 0)?',
++                'a': 'True', 'b': 'False', 'c': 'None', 'd': 'Error',
++                'correct': 'B'
++            },
++            {
++                'text': 'Which keyword is used to exit a loop?',
++                'a': 'break', 'b': 'continue', 'c': 'exit', 'd': 'stop',
++                'correct': 'A'
++            },
++            {
++                'text': 'What is the output of print([1,2,3] + [4,5,6])?',
++                'a': '[1, 2, 3, 4, 5, 6]', 'b': '[5, 7, 9]', 'c': '[1,2,3,4,5,6,7]', 'd': 'Error',
++                'correct': 'A'
++            },
++            {
++                'text': 'Which function is used to get the type of a variable?',
++                'a': 'type()', 'b': 'typeof()', 'c': 'gettype()', 'd': 'vartype()',
++                'correct': 'A'
++            }
++        ]
++        
++        for q_data in questions_data:
++            question = Question(
++                quiz_id=python_quiz.id,
++                question_text=q_data['text'],
++                option_a=q_data['a'],
++                option_b=q_data['b'],
++                option_c=q_data['c'],
++                option_d=q_data['d'],
++                correct_answer=q_data['correct']
++            )
++            db.session.add(question)
++        
++        db.session.commit()
++        print(f'✅ Successfully seeded database with "{python_quiz.title}" quiz and {len(questions_data)} questions!')
++
++if __name__ == '__main__':
++    seed_database()
+\ No newline at end of file
+diff --git a/repository_after/frontend/package.json b/repository_after/frontend/package.json
+new file mode 100644
+index 0000000..996b511
+--- /dev/null
++++ b/repository_after/frontend/package.json
+@@ -0,0 +1,34 @@
++{
++  "name": "quiz-frontend",
++  "version": "1.0.0",
++  "private": true,
++  "dependencies": {
++    "react": "^18.2.0",
++    "react-dom": "^18.2.0",
++    "react-router-dom": "^6.20.0",
++    "react-scripts": "5.0.1"
++  },
++  "scripts": {
++    "start": "react-scripts start",
++    "build": "react-scripts build",
++    "test": "react-scripts test",
++    "eject": "react-scripts eject"
++  },
++  "eslintConfig": {
++    "extends": [
++      "react-app"
++    ]
++  },
++  "browserslist": {
++    "production": [
++      ">0.2%",
++      "not dead",
++      "not op_mini all"
++    ],
++    "development": [
++      "last 1 chrome version",
++      "last 1 firefox version",
++      "last 1 safari version"
++    ]
++  }
++}
+\ No newline at end of file
+diff --git a/repository_after/frontend/public/index.html b/repository_after/frontend/public/index.html
+new file mode 100644
+index 0000000..946cc34
+--- /dev/null
++++ b/repository_after/frontend/public/index.html
+@@ -0,0 +1,12 @@
++<!DOCTYPE html>
++<html lang="en">
++  <head>
++    <meta charset="UTF-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
++    <title>Quiz Platform</title>
++  </head>
++  <body>
++    <noscript>You need to enable JavaScript to run this app.</noscript>
++    <div id="root"></div>
++  </body>
++</html>
+diff --git a/repository_after/frontend/src/App.js b/repository_after/frontend/src/App.js
+new file mode 100644
+index 0000000..0efab89
+--- /dev/null
++++ b/repository_after/frontend/src/App.js
+@@ -0,0 +1,21 @@
++import React from 'react';
++import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
++import QuizList from './components/QuizList';
++import Quiz from './components/Quiz';
++import Results from './components/Results';
++
++function App() {
++  return (
++    <Router>
++      <div style={{ minHeight: '100vh', backgroundColor: '#f5f5f5' }}>
++        <Routes>
++          <Route path="/" element={<QuizList />} />
++          <Route path="/quiz" element={<Quiz />} />
++          <Route path="/results" element={<Results />} />
++        </Routes>
++      </div>
++    </Router>
++  );
++}
++
++export default App;
+\ No newline at end of file
+diff --git a/repository_after/frontend/src/components/Quiz.js b/repository_after/frontend/src/components/Quiz.js
+new file mode 100644
+index 0000000..38e9fea
+--- /dev/null
++++ b/repository_after/frontend/src/components/Quiz.js
+@@ -0,0 +1,114 @@
++import React, { useEffect, useState } from 'react';
++import { useLocation, useNavigate } from 'react-router-dom';
++import { getSession, submitQuiz } from '../services/api';
++
++function Quiz() {
++  const { state } = useLocation();
++  const navigate = useNavigate();
++
++  // Guard: redirect to home if user landed without state (direct URL)
++  useEffect(() => {
++    if (!state) {
++      navigate('/', { replace: true });
++    }
++  }, [state, navigate]);
++
++  const [questions, setQuestions] = useState(state?.questions || []);
++  const [sessionId] = useState(state?.session_id);
++
++  const [current, setCurrent] = useState(0);
++  const [answers, setAnswers] = useState({});
++  const [timeRemaining, setTimeRemaining] = useState(0);
++  const [error, setError] = useState('');
++
++  useEffect(() => {
++    if (!sessionId) return;
++    const loadSession = async () => {
++      try {
++        const data = await getSession(sessionId);
++        setQuestions(data.questions);
++        setTimeRemaining(data.time_remaining);
++      } catch (err) {
++        setError(err.message);
++      }
++    };
++    loadSession();
++  }, [sessionId]);
++
++  useEffect(() => {
++    if (!sessionId) return;
++    const timer = setInterval(() => {
++      setTimeRemaining(t => {
++        if (t <= 1) {
++          clearInterval(timer);
++          handleSubmit();
++          return 0;
++        }
++        return t - 1;
++      });
++    }, 1000);
++    return () => clearInterval(timer);
++  }, [sessionId]); // start timer when sessionId exists
++
++  const selectAnswer = (questionId, option) => {
++    setAnswers({ ...answers, [questionId]: option });
++  };
++
++  const handleSubmit = async () => {
++    try {
++      const formattedAnswers = questions.map(q => ({
++        question_id: q.id,
++        selected: answers[q.id]
++      }));
++
++      const result = await submitQuiz(sessionId, formattedAnswers);
++      navigate('/results', { state: result });
++    } catch (err) {
++      setError(err.message);
++    }
++  };
++
++  if (!state || questions.length === 0) {
++    return (
++      <div style={{ padding: 40 }}>
++        <p>Loading quiz…</p>
++        {error && <p style={{ color: 'red' }}>{error}</p>}
++      </div>
++    );
++  }
++
++  const q = questions[current];
++
++  return (
++    <div style={{ padding: 40 }}>
++      <h2>Time Remaining: {Math.floor(timeRemaining / 60)}:{String(timeRemaining % 60).padStart(2, '0')}</h2>
++
++      {error && <p style={{ color: 'red' }}>{error}</p>}
++
++      <h3>Question {current + 1} of 10</h3>
++      <p>{q.text}</p>
++
++      {Object.entries(q.options).map(([key, value]) => (
++        <div key={key}>
++          <label>
++            <input
++              type="radio"
++              name={`q-${q.id}`}
++              checked={answers[q.id] === key}
++              onChange={() => selectAnswer(q.id, key)}
++            />
++            {key}: {value}
++          </label>
++        </div>
++      ))}
++
++      <div style={{ marginTop: 20 }}>
++        {current > 0 && <button onClick={() => setCurrent(current - 1)}>Previous</button>}
++        {current < 9 && <button onClick={() => setCurrent(current + 1)}>Next</button>}
++        {current === 9 && <button onClick={handleSubmit}>Submit Quiz</button>}
++      </div>
++    </div>
++  );
++}
++
++export default Quiz;
+diff --git a/repository_after/frontend/src/components/QuizList.js b/repository_after/frontend/src/components/QuizList.js
+new file mode 100644
+index 0000000..b2b4f70
+--- /dev/null
++++ b/repository_after/frontend/src/components/QuizList.js
+@@ -0,0 +1,59 @@
++import React, { useEffect, useState } from 'react';
++import { getQuizzes, startQuiz } from '../services/api';
++import { useNavigate } from 'react-router-dom';
++
++function QuizList() {
++  const [quizzes, setQuizzes] = useState([]);
++  const [email, setEmail] = useState('');
++  const [error, setError] = useState('');
++  const navigate = useNavigate();
++
++  useEffect(() => {
++    getQuizzes()
++      .then(setQuizzes)
++      .catch(() => setError('Failed to load quizzes'));
++  }, []);
++
++  const handleStart = async (quizId) => {
++    try {
++      if (!email) {
++        setError('Please enter your email');
++        return;
++      }
++      const data = await startQuiz(quizId, email);
++      navigate('/quiz', { state: data });
++    } catch (err) {
++      setError(err.message);
++    }
++  };
++
++  return (
++    <div style={{ padding: 40 }}>
++      <h1>Developer Skills Quiz</h1>
++
++      <input
++        type="email"
++        placeholder="Enter your email"
++        value={email}
++        onChange={e => setEmail(e.target.value)}
++        style={{ padding: 10, width: 300 }}
++      />
++
++      {error && <p style={{ color: 'red' }}>{error}</p>}
++
++      <ul style={{ marginTop: 20 }}>
++        {quizzes.map(q => (
++          <li key={q.id} style={{ marginBottom: 15 }}>
++            <strong>{q.title}</strong> ({q.difficulty})  
++            <br />
++            Attempts: {q.total_attempts} | Avg Score: {q.average_score}% | Pass Rate: {q.pass_rate}%
++            <br />
++            <button onClick={() => handleStart(q.id)}>Start Quiz</button>
++          </li>
++        ))}
++      </ul>
++    </div>
++  );
++}
++
++export default QuizList;
+diff --git a/repository_after/frontend/src/components/Results.js b/repository_after/frontend/src/components/Results.js
+new file mode 100644
+index 0000000..e6064ac
+--- /dev/null
++++ b/repository_after/frontend/src/components/Results.js
+@@ -0,0 +1,38 @@
++import React from 'react';
++import { useLocation, useNavigate } from 'react-router-dom';
++
++function Results() {
++  const { state } = useLocation();
++  const navigate = useNavigate();
++
++  if (!state) {
++    return (
++      <div style={{ padding: 40 }}>
++        <p>No results to show. Please take a quiz first.</p>
++        <button onClick={() => navigate('/')}>Back to Quizzes</button>
++      </div>
++    );
++  }
++
++  return (
++    <div style={{ padding: 40 }}>
++      <h1>Quiz Results</h1>
++
++      <p><strong>Score:</strong> {state.score}%</p>
++      <p><strong>Status:</strong> {state.passed ? '✅ Passed' : '❌ Failed'}</p>
++      <p><strong>Correct Answers:</strong> {state.correct_count} / {state.total_questions}</p>
++      <p><strong>Global Rank:</strong> #{state.global_rank}</p>
++
++      <h3>Updated Quiz Statistics</h3>
++      <ul>
++        <li>Total Attempts: {state.quiz_stats.total_attempts}</li>
++        <li>Average Score: {state.quiz_stats.average_score}%</li>
++        <li>Pass Rate: {state.quiz_stats.pass_rate}%</li>
++      </ul>
++
++      <button onClick={() => navigate('/')}>Back to Quizzes</button>
++    </div>
++  );
++}
++
++export default Results;
+diff --git a/repository_after/frontend/src/index.js b/repository_after/frontend/src/index.js
+new file mode 100644
+index 0000000..5851d84
+--- /dev/null
++++ b/repository_after/frontend/src/index.js
+@@ -0,0 +1,10 @@
++import React from 'react';
++import ReactDOM from 'react-dom/client';
++import App from './App';
++
++const root = ReactDOM.createRoot(document.getElementById('root'));
++root.render(
++  <React.StrictMode>
++    <App />
++  </React.StrictMode>
++);
+\ No newline at end of file
+diff --git a/repository_after/frontend/src/services/api.js b/repository_after/frontend/src/services/api.js
+new file mode 100644
+index 0000000..dcebb06
+--- /dev/null
++++ b/repository_after/frontend/src/services/api.js
+@@ -0,0 +1,43 @@
++const API_BASE_URL = 'http://localhost:5000/api';
++
++async function handleResponse(response) {
++  const data = await response.json();
++  if (!response.ok) {
++    throw new Error(data.error || `HTTP ${response.status}`);
++  }
++  return data;
++}
++
++export const getQuizzes = async () => {
++  const response = await fetch(`${API_BASE_URL}/quizzes`);
++  return handleResponse(response);
++};
++
++export const startQuiz = async (quizId, userEmail) => {
++  const response = await fetch(`${API_BASE_URL}/quiz/start`, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({
++      quiz_id: quizId,
++      user_email: userEmail
++    })
++  });
++  return handleResponse(response);
++};
++
++export const getSession = async (sessionId) => {
++  const response = await fetch(`${API_BASE_URL}/quiz/session/${sessionId}`);
++  return handleResponse(response);
++};
++
++export const submitQuiz = async (sessionId, answers) => {
++  const response = await fetch(`${API_BASE_URL}/quiz/submit`, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({
++      session_id: sessionId,
++      answers
++    })
++  });
++  return handleResponse(response);
++};

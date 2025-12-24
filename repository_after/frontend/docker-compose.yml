@@ -1,0 +1,20 @@
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - REACT_APP_API_URL=http://localhost:5000/api
+    container_name: quiz-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_URL=http://localhost:5000/api
+    networks:
+      - quiz-network
+    restart: unless-stopped
+    # Note: Frontend expects backend to be running on localhost:5000
+
+networks:
+  quiz-network:
+    driver: bridge

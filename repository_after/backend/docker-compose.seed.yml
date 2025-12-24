@@ -1,0 +1,29 @@
+services:
+  seed:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quiz-seed
+    environment:
+      - DATABASE_PATH=/app/data/quiz_platform.db
+      - FLASK_ENV=production
+    volumes:
+      - backend-data:/app/data
+    networks:
+      - quiz-network
+    command: >
+      sh -c "
+        echo 'Initializing database...' &&
+        python -c 'from src.app import app; from src.models import db; app.app_context().push(); db.create_all()' &&
+        echo 'Seeding database...' &&
+        python -m src.seed &&
+        echo '✅ Database seeded successfully!'
+      "
+
+volumes:
+  backend-data:
+    driver: local
+
+networks:
+  quiz-network:
+    driver: bridge

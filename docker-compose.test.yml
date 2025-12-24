@@ -1,0 +1,28 @@
+services:
+  backend-test:
+    build:
+      context: ./repository_after/backend
+      dockerfile: Dockerfile
+    container_name: quiz-backend-test
+    environment:
+      - FLASK_ENV=testing
+      - PYTEST_CURRENT_TEST=1
+      - PYTHONPATH=/app
+    volumes:
+      # Mount backend code
+      - ./repository_after/backend:/app:ro
+      # Mount tests
+      - ./tests:/tests:ro
+    working_dir: /tests
+    command: >
+      sh -c "
+        pip install -q pytest pytest-flask freezegun &&
+        # Run pytest with cache in writable location
+        PYTHONPATH=/app pytest . -v --tb=short --cache-clear
+      "
+    networks:
+      - quiz-test-network
+
+networks:
+  quiz-test-network:
+    driver: bridge
